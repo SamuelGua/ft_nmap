@@ -1,25 +1,38 @@
 use std::fs::File;
 use std::io;
 use std::io::BufRead;
-use std::net::IpAddr;
+use std::net::{ToSocketAddrs, SocketAddr, Ipv4Addr};
+use std::fmt;
 
 pub enum TypeScan { SYN, NULL, ACK, XMAS, UDP }
 
+impl fmt::Display for TypeScan {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        let s = match self {
+            TypeScan::SYN  => "SYN",
+            TypeScan::NULL => "NULL",
+            TypeScan::ACK  => "ACK",
+            TypeScan::XMAS => "XMAS",
+            TypeScan::UDP  => "UDP",
+        };
+        write!(f, "{s}")
+    }
+}
 
 pub struct Parameters {
     pub ports: Vec<u16>,
-    pub ip: Vec<IpAddr>,
+    pub ip: Vec<Ipv4Addr>,
     pub speedup: u16,
-    pub scan: TypeScan,
+    pub scan: Vec<TypeScan>,
 }
 // [--help] [--ports [Numbers/ranged]] --ip IP_ADDRESS | --file FILE [--speedup] [--scan [type]]
 impl Parameters {
     pub fn new_argv<I>(mut args: I) -> Result<Self, String>
     where I: Iterator<Item = String> {
         let mut ports: Vec<u16> = Vec::new();
-        let mut ip: Vec<IpAddr> = Vec::new();
+        let mut ip: Vec<Ipv4Addr> = Vec::new();
         let mut speedup: u16 = 1;
-        let mut scan: TypeScan = TypeScan::SYN;
+        let mut scan: Vec<TypeScan> = Vec::new();
 
         while let Some(arg) = args.next() {
             match arg.as_str() {
@@ -39,7 +52,6 @@ impl Parameters {
                     let value = args.next().ok_or_else(|| "Option --ip attend une IP".to_string())?;
                     let parsed_ip = Self::setup_ip(&value)?;
                     ip.push(parsed_ip);
-                    println!("{}", parsed_ip);
                 }
                 "--file" => {
                     if ip.is_empty() == false {
@@ -52,7 +64,11 @@ impl Parameters {
                 "--speedup" => {
                     let value = args.next().ok_or_else(|| "Option --speedup attend un argument".to_string())?;
                     let parsed_speedup = Self::setup_speedup(&value)?;
-                    speedup = parsed_speedup;
+                    if parsed_speedup > 250 {
+                        speedup = 250
+                    } else {
+                        speedup = parsed_speedup;
+                    }
                 }
                 "--scan" => {
                     let value = args.next().ok_or_else(|| "Option --scan attend une de ces valeurs".to_string())?;
@@ -60,7 +76,16 @@ impl Parameters {
                     scan = parsed_scan;
                 }
                 _ => {
-                    return Err(format!("Incorrect argument: {}", arg))
+                    if ip.is_empty() {
+                        match Self::resolve_fqdn(&arg) {
+                            Ok(ip_fqdn) => {
+                                ip.push(ip_fqdn);
+                                continue;
+                            },
+                            Err(e) => return Err(format!("{e}: {arg}")),
+                        }
+                    }
+                    return Err(format!("Incorrect argument: {arg}"))
                 }
             }
         }
@@ -71,22 +96,25 @@ impl Parameters {
         if ports.is_empty() {
             ports.extend(1..=1024)
         } else {
-        ports.sort();
-        ports.dedup();
+            ports.sort();
+            ports.dedup();
         }
 
         Ok(Parameters { ports, ip, speedup, scan })
     }
 
-    fn setup_scan(scan_arg: &str) -> Result<TypeScan, String> {
-         match scan_arg {
-            "SYN" => Ok(TypeScan::SYN),
-            "NULL" => Ok(TypeScan::NULL),
-            "ACK" => Ok(TypeScan::ACK),
-            "XMAS" => Ok(TypeScan::XMAS),
-            "UDP" => Ok(TypeScan::UDP),
-            _ => Err("Wrong parameter format.".to_string()),
-        }
+    fn setup_scan(scan_arg: &str) -> Result<Vec<TypeScan>, String> {
+        scan_arg
+            .split(',')
+            .map(|scan| match scan.trim() {
+                "SYN" => Ok(TypeScan::SYN),
+                "NULL" => Ok(TypeScan::NULL),
+                "ACK" => Ok(TypeScan::ACK),
+                "XMAS" => Ok(TypeScan::XMAS),
+                "UDP" => Ok(TypeScan::UDP),
+                _ => Err("Wrong parameter format.".to_string()),
+            })
+            .collect()
     }
 
     fn setup_ports(args: &str) -> Result<Vec<u16>, String> {
@@ -112,18 +140,18 @@ impl Parameters {
         Ok(ports)
     }
 
-    fn setup_ip(args: &str) -> Result<IpAddr, String>  {
-        args.parse::<IpAddr>().map_err(|e| e.to_string())
+    fn setup_ip(args: &str) -> Result<Ipv4Addr, String>  {
+        args.parse::<Ipv4Addr>().map_err(|e| e.to_string())
     }
 
-    fn setup_ip_in_file(path: &str) -> Result<Vec<IpAddr>, String> {
-        let mut ip: Vec<IpAddr> = Vec::new();
+    fn setup_ip_in_file(path: &str) -> Result<Vec<Ipv4Addr>, String> {
+        let mut ip: Vec<Ipv4Addr> = Vec::new();
         let file = File::open(path).map_err(|e| format!("error file {}", e))?;
         let lecteur = io::BufReader::new(file);
 
         for ligne in lecteur.lines() {
             let ligne_text = ligne.unwrap(); // a gerer aussi
-            match ligne_text.trim().parse::<IpAddr>() {
+            match ligne_text.trim().parse::<Ipv4Addr>() {
                 Ok(valid_ip) => ip.push(valid_ip),
                 Err(_) =>  println!("Wrong ip: {}", ligne_text),
             }
@@ -134,14 +162,36 @@ impl Parameters {
     fn setup_speedup(args: &str) -> Result<u16, String>  {
         args.parse::<u16>().map_err(|e| e.to_string())
     }
+
+    fn resolve_fqdn(args: &str) -> Result<Ipv4Addr, String> {
+        (args, 0)
+            .to_socket_addrs()
+            .map_err(|e| format!("{e}"))?
+            .find_map(|addr| match addr {
+                SocketAddr::V4(v4) => Some(*v4.ip()),
+                SocketAddr::V6(_) => None,
+        })
+        .ok_or_else(|| "aucune IPv4 trouvée".to_string())
+    }
     
     fn print_helper() {
-        println!("ft_nmap [OPTIONS]\n
-            --help Print this help screen\n
-            --ports ports to scan (eg: 1-10 or 1,2,3 or 1,5-15)\n
-            --ip ip addresses to scan in dot format\n
-            --file File name containing IP addresses to scan,\n
-            --speedup [250 max] number of parallel threads to use\n
-            --scan SYN/NULL/FIN/XMAS/ACK/UDP");
+        println!("ft_nmap [OPTIONS]
+        --help Print this help screen
+        --ports ports to scan (eg: 1-10 or 1,2,3 or 1,5-15)
+        --ip ip addresses to scan in dot format
+        --file File name containing IP addresses to scan,
+        --speedup [250 max] number of parallel threads to use
+        --scan SYN/NULL/FIN/XMAS/ACK/UDP");
+    }
+    pub fn print_params(&self) {
+        print!("ip: ");
+        self.ip.iter().for_each(|x| print!("{} ", x));
+        println!(); 
+        print!("ports: ");
+        self.ports.iter().for_each(|x| print!("{} ", x));
+        println!(); 
+        println!("speedup: {}", self.speedup);
+        self.scan.iter().for_each(|x| print!("{} ", x));
+        println!();
     }
 }
